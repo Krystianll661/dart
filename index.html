@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="pl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Licznik darta</title>
+<meta name="claude:search" content="Licznik punktów do darta. Włączasz kamerę, kalibrujesz obraz czterema dotknięciami a lotki są wykrywane automatycznie, z możliwością ręcznej poprawki. Gra 301 lub 501 dla jednej albo dwóch osób.">
+<style>
+:root{box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0);--bg:#eef0e8;--fg:#142019;--card:#fff;--g:#0b7a43;--r:#c62f2f}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#101b15;--fg:#eef0e8;--card:#1b2a21}}
+:root[data-theme=dark]{--bg:#101b15;--fg:#eef0e8;--card:#1b2a21}
+*{box-sizing:inherit}body{margin:0;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif}
+main{max-width:560px;margin:auto;padding:12px}
+#gracze{display:flex;gap:8px}.p{flex:1;background:var(--card);padding:8px 12px;border-bottom:5px solid transparent}
+.p.a{border-color:var(--r)}.p b{display:block;font-size:52px;font-variant-numeric:tabular-nums}
+button,select,.file{font:inherit;padding:12px;border:0;border-radius:6px;background:var(--card);color:var(--fg)}
+.file{display:block;background:var(--g);color:#fff;text-align:center;margin:10px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.row>*{flex:1}
+canvas{width:100%;display:block;touch-action:manipulation}
+#info{font-weight:600;min-height:3em}
+</style></head><body><main>
+<div id="gracze"></div>
+<p id="info" aria-live="polite">Ustaw telefon na statywie i włącz kamerę.</p>
+<canvas id="c" width="0" height="0"></canvas>
+<video id="v" playsinline muted hidden></video>
+<button class="file" id="cam" style="width:100%">Włącz kamerę</button>
+<p id="model">Wczytuję model…</p>
+<p id="diag"></p>
+<div class="row"><button id="teraz">Sprawdź rzut</button><button id="popraw">Popraw ostatni rzut</button><button id="kal">Kalibruj od nowa</button></div>
+<div class="row"><button id="miss">Pudło (0)</button><button id="undo">Cofnij rzut</button></div>
+<div class="row">
+<select id="start" aria-label="Gra"><option>501</option><option>301</option></select>
+<select id="ilu" aria-label="Liczba graczy"><option value="1">1 gracz</option><option value="2" selected>2 graczy</option></select>
+<select id="out" aria-label="Zakończenie"><option value="1">Koniec na double</option><option value="0">Koniec dowolny</option></select>
+<button id="nowa">Nowa gra</button></div>
+<h2>Zbieranie zdjęć do nauki</h2>
+<div class="row"><button id="stop">Zrób stopklatkę</button><button id="zapisz">Zapisz zdjęcie</button></div>
+<div class="row"><button id="pobierz">Pobierz paczkę</button></div>
+<p id="ile"></p>
+</main><script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),c=$('c'),x=c.getContext('2d');
+const NUM=[20,1,18,4,13,6,10,15,2,17,3,19,7,16,8,11,14,9,12,5];
+const PUNKTY=[['20 i 1',9],['6 i 10',99],['3 i 19',189],['11 i 14',279]];
+let licz=0,G=null,slad=[],img=null,cal=[],H=null,marks=[],S,hist=[];
+function nowa(){const s=+$('start').value;S={w:Array(+$('ilu').value).fill(s),g:0,n:0,poczatek:s,end:false};hist=[];marks=[];ui();draw();tip()}
+function ui(){$('gracze').innerHTML=S.w.map((v,i)=>`<div class="p ${i==S.g?'a':''}">Gracz ${i+1}<b>${v}</b></div>`).join('')}
+function tip(t){$('info').textContent=t||(!img?'Ustaw telefon na statywie i włącz kamerę.':!H?`Szukam tarczy. Jeśli nie znajdę, ustaw ręcznie ${cal.length+1}/4: dotknij zewnętrznego drutu double na granicy pól ${PUNKTY[cal.length][0]}.`:S.end?'Koniec gry. Zacznij nową.':`Gracz ${S.g+1}, rzut ${S.n+1}/3: rzucaj.`)}
+function draw(){if(!img)return;x.drawImage(img,0,0,c.width,c.height);const r=c.width/90;
+if(H&&G){x.lineWidth=1;x.strokeStyle='#39ff88';const q=(rad,a)=>{a*=Math.PI/180;const X=rad*Math.sin(a),Y=-rad*Math.cos(a),d=G[6]*X+G[7]*Y+1;return[(G[0]*X+G[1]*Y+G[2])/d,(G[3]*X+G[4]*Y+G[5])/d]};
+for(const rad of[170,162,107,99,15.9]){x.beginPath();for(let a=0;a<=360;a+=6)x.lineTo(...q(rad,a));x.stroke()}
+for(let a=9;a<360;a+=18){x.beginPath();x.moveTo(...q(15.9,a));x.lineTo(...q(170,a));x.stroke()}
+x.fillStyle='#39ff88';x.font=`${c.width/35}px sans-serif`;x.textAlign='center';x.fillText('20',...q(185,0));x.fillText('6',...q(185,90));x.fillText('3',...q(185,180))}
+x.fillStyle='#f0f';for(const i of slad)x.fillRect(i%c.width,Math.floor(i/c.width),1,1);
+for(const [p,col] of [...cal.map(p=>[p,'#ffd400']),...marks.map(p=>[p,'#00e5ff'])]){x.beginPath();x.arc(p[0],p[1],r,0,7);x.lineWidth=r/2;x.strokeStyle=col;x.stroke()}}
+function homografia(src,dst){const s=500,t=170,A=Array.from({length:8},()=>Array(9).fill(0));
+src.forEach(([u,v],i)=>{u/=s;v/=s;const X=dst[i][0]/t,Y=dst[i][1]/t;for(const w of[[u,v,1,0,0,0,-u*X,-v*X,X],[0,0,0,u,v,1,-u*Y,-v*Y,Y]])for(let j=0;j<8;j++)for(let k=0;k<9;k++)A[j][k]+=w[j]*w[k]});
+for(let k=0;k<8;k++){let m=k;for(let i=k+1;i<8;i++)if(Math.abs(A[i][k])>Math.abs(A[m][k]))m=i;[A[k],A[m]]=[A[m],A[k]];if(Math.abs(A[k][k])<1e-12)return null;
+for(let i=0;i<8;i++)if(i!=k){const f=A[i][k]/A[k][k];for(let j=k;j<9;j++)A[i][j]-=f*A[k][j]}}
+const h=A.map((w,i)=>w[8]/w[i]);return[h[0]*t/s,h[1]*t/s,h[2]*t,h[3]*t/s,h[4]*t/s,h[5]*t,h[6]/s,h[7]/s]}
+// Szuka pierścienia double po kolorach i zwraca 20 punktów na granicach pól
+function znajdz(d,W,HH){const N=W*HH,kol=new Uint8Array(N);
+for(let i=0;i<N;i++){const r=d[4*i],g=d[4*i+1],b=d[4*i+2];if(r>80&&r>g*1.6&&r>b*1.4)kol[i]=1;else if(g>55&&g>r*1.3&&g>b*1.05)kol[i]=2}
+const wolne=kol.map(k=>k?1:0);let best=null,pole=0;
+for(let i=0;i<N;i++){if(!wolne[i])continue;wolne[i]=0;const q=[i];let x0=W,x1=0,y0=HH,y1=0;
+for(let n=0;n<q.length;n++){const u=q[n]%W,v=q[n]/W|0;x0=Math.min(x0,u);x1=Math.max(x1,u);y0=Math.min(y0,v);y1=Math.max(y1,v);
+for(let dy=-3;dy<=3;dy++)for(let dx=-3;dx<=3;dx++){const a=u+dx,b=v+dy,j=b*W+a;if(a>=0&&a<W&&b>=0&&b<HH&&wolne[j]){wolne[j]=0;q.push(j)}}}
+const s=(x1-x0)*(y1-y0);if(s>pole){pole=s;best={q,cx:(x0+x1)/2,cy:(y0+y1)/2}}}
+if(!best||pole<N*.04)return null;
+const M=360,far=Array(M);for(const i of best.q){const u=i%W,v=i/W|0,dx=u-best.cx,dy=v-best.cy,a=Math.floor((Math.atan2(dx,-dy)/(2*Math.PI)+1)*M)%M,r=Math.hypot(dx,dy);if(!far[a]||r>far[a].r)far[a]={r,u,v,k:kol[i]}}
+const L=far.filter(Boolean);if(L.length<M*.8)return null;const n=L.length;
+const k=L.map((_,i)=>{let s=0;for(let j=-2;j<=2;j++)s+=L[(i+j+n)%n].k==1?1:-1;return s>0?1:2});
+const gr=[];for(let i=0;i<n;i++)if(k[i]!=k[(i+1)%n])gr.push(i);
+if(gr.length!=20)return null;
+let start=-1,min=1e9;for(let j=0;j<20;j++){const a=gr[j],b=gr[(j+1)%20],m=L[(a+1+((b-a+n)%n>>1))%n];if(k[(a+1)%n]!=1)continue;const od=Math.abs(Math.atan2(m.u-best.cx,best.cy-m.v));if(od<min){min=od;start=j}}
+if(start<0)return null;
+const src=[],dst=[];for(let j=0;j<20;j++){const i=gr[(start+j)%20],A=L[i],B=L[(i+1)%n],kat=(j*18-9)*Math.PI/180;src.push([(A.u+B.u)/2,(A.v+B.v)/2]);dst.push([170*Math.sin(kat),-170*Math.cos(kat)])}
+return{src,dst}}
+function autokal(){const f=znajdz(fx.getImageData(0,0,fr.width,fr.height).data,fr.width,fr.height);if(!f)return false;
+// obraz ze świeżej klatki, bez narysowanych znaczników
+H=homografia(f.src,f.dst);G=H&&homografia(f.dst,f.src);if(!H)return false;cal=[];ref=null;tip();$('diag').textContent='Znalazłem tarczę. Sprawdź, czy zielona siatka leży na drutach.';return true}
+function punkt([u,v]){const d=H[6]*u+H[7]*v+1,X=(H[0]*u+H[1]*v+H[2])/d,Y=(H[3]*u+H[4]*v+H[5])/d,r=Math.hypot(X,Y);
+if(r<=6.35)return[50,2,'Bull 50'];if(r<=15.9)return[25,1,'25'];if(r>170)return[0,0,'Pudło'];
+const k=(Math.atan2(X,-Y)*180/Math.PI+369)%360,n=NUM[Math.floor(k/18)],m=r>=162?2:r>=99&&r<=107?3:1;return[n*m,m,['','','Double ','Triple '][m]+n]}
+function rzut([pkt,m,nazwa],poz){if(!H||S.end)return;hist.push(JSON.stringify([S,marks,czekaj]));if(poz)marks.push(poz);
+const g=S.g,dbl=+$('out').value,zost=S.w[g]-pkt;let msg=`${nazwa}: ${pkt} pkt.`,koniec=false;
+if(zost<0||(dbl&&zost==1)||(dbl&&zost==0&&m!=2)){S.w[g]=S.poczatek;msg+=' Fura, wynik wraca.';koniec=true}
+else{S.w[g]=zost;if(!zost){S.end=true;msg+=` Wygrywa gracz ${g+1}!`}}
+S.n++;if(!S.end&&(S.n==3||koniec)){S.g=(g+1)%S.w.length;S.n=0;S.poczatek=S.w[S.g];marks=[];czekaj=true;msg+=` Wyjmij lotki, teraz gracz ${S.g+1}.`}
+ui();draw();tip(msg)}
+const v=$('v'),fr=document.createElement('canvas'),fx=fr.getContext('2d',{willReadFrequently:true});
+let prev=null,ref=null,pusta=null,spokoj=0,reka=false,popraw=false;
+$('cam').onclick=async()=>{if(v.srcObject)return;try{
+v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280}},audio:false});
+await v.play();const s=Math.min(1,960/v.videoWidth);c.width=fr.width=v.videoWidth*s;c.height=fr.height=v.videoHeight*s;img=fr;$('cam').hidden=true;kalibruj();setInterval(klatka,120);
+try{await navigator.wakeLock.request('screen')}catch(e){}
+}catch(e){v.srcObject=null;tip('Kamera jest tu niedostępna. Otwórz tę stronę w Safari lub Chrome (nie w aplikacji Claude) i zezwól na kamerę.')}};
+function kalibruj(){slad=[];G=null;cal=[];H=null;marks=[];ref=pusta=null;czekaj=false;tip();}
+function szary(){const d=fx.getImageData(0,0,fr.width,fr.height).data,g=new Uint8Array(d.length/4);for(let i=0;i<g.length;i++)g[i]=(d[4*i]*3+d[4*i+1]*6+d[4*i+2])/10;const W=fr.width,o=g.slice();for(let i=0;i<g.length-W-1;i++)o[i]=(g[i]+g[i+1]+g[i+W]+g[i+W+1])>>2;return o}
+function roznica(a,b){const m=[];for(let i=0;i<a.length;i++)if(Math.abs(a[i]-b[i])>22)m.push(i);return m}
+function klatka(){if(v.readyState<2||groty||zajety)return;fx.drawImage(v,0,0,fr.width,fr.height);draw();if(!H){if(!cal.length&&++licz%8==0)autokal();return}const g=szary();
+if(!ref){ref=pusta=g;prev=g;return}
+const ruch=roznica(g,prev).length/g.length;prev=g;
+const zmiana=roznica(g,ref),ile=zmiana.length/g.length,proc=n=>(n*100).toFixed(2)+'%';
+const stan=ruch>.012?'ruch w kadrze':czekaj?'czekam na wyjęcie lotek':'obserwuję';
+if(++licz%4==0)$('diag').textContent=`Ruch ${proc(ruch)}, zmiana ${proc(ile)}: ${stan}.`;
+if(ruch>.012){spokoj=0;return}
+if(++spokoj<3)return;
+if(czekaj){if(roznica(g,pusta).length<g.length*.01){ref=pusta=g;marks=[];czekaj=false;tip()}return}
+if(marks.length&&roznica(g,pusta).length<g.length*.002){ref=pusta=g;marks=[];return}
+if(S.end||ile<.00015||ile>.1)return;
+wykryj(g)}
+let sesja=null,zajety=false;
+const pole=document.createElement('canvas');pole.width=pole.height=960;const px=pole.getContext('2d',{willReadFrequently:true});
+(async()=>{try{ort.env.wasm.wasmPaths='https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';ort.env.wasm.numThreads=1;
+sesja=await ort.InferenceSession.create('best.onnx');$('model').textContent='Model wczytany.'}catch(e){$('model').textContent='Nie udało się wczytać modelu best.onnx: '+e.message}})();
+async function groty_modelu(){const k=Math.min(960/fr.width,960/fr.height),ox=(960-fr.width*k)/2,oy=(960-fr.height*k)/2;
+px.fillStyle='rgb(114,114,114)';px.fillRect(0,0,960,960);px.drawImage(fr,ox,oy,fr.width*k,fr.height*k);
+const d=px.getImageData(0,0,960,960).data,N=960*960,we=new Float32Array(3*N);for(let i=0;i<N;i++)for(let j=0;j<3;j++)we[j*N+i]=d[4*i+j]/255;
+const wy=await sesja.run({[sesja.inputNames[0]]:new ort.Tensor('float32',we,[1,3,960,960])}),t=wy[sesja.outputNames[0]],n=t.dims[2],o=t.data,kand=[];
+for(let i=0;i<n;i++)if(o[4*n+i]>.3)kand.push([(o[i]-ox)/k,(o[n+i]-oy)/k,o[4*n+i]]);
+kand.sort((a,b)=>b[2]-a[2]);const wynik=[];for(const p of kand)if(wynik.every(q=>Math.hypot(p[0]-q[0],p[1]-q[1])>10))wynik.push(p);return wynik}
+async function wykryj(g){if(!sesja||zajety)return false;zajety=true;let ile=0;const start=hist.length;
+try{const t=await groty_modelu();if(!H||hist.length!=start)return true;
+for(const p of t){if(czekaj||S.end||marks.length>=3)break;if(marks.every(q=>Math.hypot(p[0]-q[0],p[1]-q[1])>14)){const xy=[p[0],p[1]];rzut(punkt(xy),xy);ile++}}
+$('diag').textContent=ile?'Model wykrył lotkę.':'Model nie widzi nowej lotki.';ref=g}catch(e){$('diag').textContent='Błąd modelu: '+e.message}finally{zajety=false}
+return ile>0}
+c.onclick=e=>{if(!img)return;const b=c.getBoundingClientRect(),p=[(e.clientX-b.left)*c.width/b.width,(e.clientY-b.top)*c.height/b.height];
+if(groty){groty.push(p);x.fillStyle='#f0f';x.beginPath();x.arc(p[0],p[1],5,0,7);x.fill();$('ile').textContent=`Zaznaczone groty: ${groty.length}.`;return}
+if(!H){cal.push(p);if(cal.length==4){const T=PUNKTY.map(([,a])=>[170*Math.sin(a*Math.PI/180),-170*Math.cos(a*Math.PI/180)]);H=homografia(cal,T);G=H&&homografia(T,cal);if(!H)cal=[]}tip();return}
+if(popraw){cofnij();popraw=false}rzut(punkt(p),p)};
+function cofnij(){if(!hist.length)return;[S,marks,czekaj]=JSON.parse(hist.pop());ui();draw();tip()}
+$('miss').onclick=()=>rzut([0,0,'Pudło']);
+$('undo').onclick=cofnij;
+$('popraw').onclick=()=>{if(hist.length){popraw=true;tip('Dotknij właściwego miejsca ostatniego trafienia.')}};
+$('teraz').onclick=async()=>{if(!H||!ref||czekaj||S.end||zajety)return;fx.drawImage(v,0,0,fr.width,fr.height);if(!await wykryj(szary()))tip('Nie widzę nowej lotki. Dotknij miejsca trafienia.')};
+$('kal').onclick=()=>{if(img)kalibruj()};
+$('nowa').onclick=()=>{nowa();ref=null;czekaj=false};
+let czekaj=false,groty=null,dl=null;
+if(window.claude)claude.use('downloads').then(d=>dl=d);
+const baza=new Promise((ok,zle)=>{try{const r=indexedDB.open('dart',1);r.onupgradeneeded=()=>r.result.createObjectStore('z',{autoIncrement:true});r.onsuccess=()=>ok(r.result);r.onerror=zle}catch(e){zle(e)}});
+const op=(tryb,f)=>baza.then(db=>new Promise((ok,zle)=>{const t=db.transaction('z',tryb),r=f(t.objectStore('z'));t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=zle}));
+const pamiec=[];
+const wszystkie=()=>op('readonly',o=>o.getAll()).catch(()=>[]).then(a=>a.concat(pamiec));
+const licznik=(txt='')=>wszystkie().then(a=>$('ile').textContent=`${txt}Zdjęcia w paczce: ${a.length}.`+(pamiec.length?' Uwaga: nie da się ich tu zapisać na stałe, pobierz paczkę przed zamknięciem strony.':''));
+$('stop').onclick=()=>{if(!img){$('ile').textContent='Najpierw włącz kamerę.';return}
+if(groty){groty=null;$('stop').textContent='Zrób stopklatkę';ref=null;licznik();return}
+fx.drawImage(v,0,0,fr.width,fr.height);x.drawImage(fr,0,0);groty=[];$('stop').textContent='Anuluj stopklatkę';$('ile').textContent='Dotknij każdego grotu, potem zapisz.'};
+$('zapisz').onclick=()=>{if(!groty)return;const t=groty,W=fr.width,H0=fr.height,opis=t.map(([u,w])=>`0 ${(u/W).toFixed(5)} ${(w/H0).toFixed(5)} ${(24/W).toFixed(5)} ${(24/H0).toFixed(5)}`).join('\n');
+const obraz=Uint8Array.from(atob(fr.toDataURL('image/jpeg',.9).split(',')[1]),z=>z.charCodeAt(0)),wpis={obraz,opis};
+groty=null;ref=null;$('stop').textContent='Zrób stopklatkę';
+op('readwrite',o=>o.add(wpis)).catch(()=>{pamiec.push(wpis)}).then(()=>licznik('Dodano. '))};
+$('pobierz').onclick=async()=>{try{const a=await wszystkie();if(!a.length)return licznik('Nie ma czego pobrać. ');
+const z=new JSZip();a.forEach((e,i)=>{z.file(`images/${i}.jpg`,e.obraz);z.file(`labels/${i}.txt`,e.opis)});
+const data=await z.generateAsync({type:'blob'}),filename='zdjecia-darta.zip';
+if(dl)await dl.save({filename,data});else{const l=document.createElement('a');l.href=URL.createObjectURL(data);l.download=filename;l.click()}}catch(e){$('ile').textContent='Nie udało się pobrać paczki.'}};
+licznik();
+nowa();
+</script></body></html>
